@@ -124,6 +124,16 @@ function queue(url: URL, service: Workbench, run: string): Reply {
   return reply(service.queue(run, offset, limit, state === "pending"));
 }
 
+function formCheck(url: URL, service: Workbench, migration: string): Reply {
+  const options = url.searchParams;
+  const keys = [...options.keys()];
+  if (keys.some(key => !["width", "height", "dx", "dy"].includes(key))
+      || new Set(keys).size !== keys.length || keys.length !== 4) {
+    reject("形态核验需要各一个 width、height、dx、dy");
+  }
+  return reply(service.checkForm(migration, options));
+}
+
 async function route(request: IncomingMessage, service: Workbench): Promise<Reply> {
   const url = new URL(request.url ?? "/", "http://localhost");
   const [prefix, collection, key, segment, item] = readParts(url);
@@ -136,6 +146,9 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
   }
   if (request.method === "GET" && collection === "runs" && segment === "reviews" && count === 4) {
     return queue(url, service, key);
+  }
+  if (request.method === "GET" && collection === "migrations" && segment === "forms" && count === 4) {
+    return formCheck(url, service, key);
   }
   noQuery(url);
   if (request.method === "POST" && count === 2) {
@@ -156,6 +169,14 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
         return registered(service.submitReview(await body(request, false)));
       case "profiles":
         return reply(service.profile(await body(request, false)));
+      case "mappings":
+        return registered(service.registerMapping(await body(request, false)));
+      case "region-bases":
+        return registered(service.establishBasis(await body(request, false)));
+      case "migrations":
+        return registered(service.submitMigration(await body(request, false)));
+      case "migration-reruns":
+        return reply(service.rerunMigration(await body(request, false)));
     }
   }
   if (request.method === "GET") {
@@ -173,6 +194,10 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
           return reply(service.qualification(key));
         case "runs":
           return reply(service.run(key));
+        case "mappings":
+          return reply(service.mapping(key));
+        case "migrations":
+          return reply(service.migration(key));
       }
     }
   }

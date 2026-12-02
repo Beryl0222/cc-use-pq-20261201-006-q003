@@ -1,7 +1,7 @@
-import { ContractError, conflict, digest, id, missing, object } from "../contract.js";
+import { ContractError, conflict, digest, id, integer, list, missing, object, reject } from "../contract.js";
 import { DEFAULT_BUDGET, readKernel } from "../operator/execute.js";
 import type { Budget } from "../operator/execute.js";
-import { layoutKey, readLayout, readRef } from "../operator/layout.js";
+import { layoutKey, readLayout, readPage, readRef } from "../operator/layout.js";
 import { profile } from "../operator/profile.js";
 import type { Layout } from "../operator/layout.js";
 import { activate, getLayout, readActivation, readCertificate, releaseUsable } from "../release/catalog.js";
@@ -16,6 +16,14 @@ import { replayRun } from "./replay.js";
 import { checkReview, readReview, reviewKey, reviewQueue } from "./review.js";
 import type { ReviewInput } from "./review.js";
 import { GENESIS, Journal } from "./journal.js";
+import { readMapping, resolveMapping } from "../migration/mapping.js";
+import type { MigrationMapping } from "../migration/mapping.js";
+import { buildBasis, basisKey, readFragment } from "../migration/region.js";
+import type { RegionBasis } from "../migration/region.js";
+import { qualifyMigration, formCovered } from "../migration/qualify.js";
+import type { MigrationQualification } from "../migration/qualify.js";
+import type { CheckPageInput } from "../migration/check.js";
+import { impactSurface } from "../migration/check.js";
 
 interface RegisteredSuite {
   suite: Suite;
@@ -28,7 +36,10 @@ type Event =
   | { type: "qualification"; report: Qualification }
   | { type: "release"; release: Release }
   | { type: "run"; run: Run }
-  | { type: "review"; review: ReviewInput };
+  | { type: "review"; review: ReviewInput }
+  | { type: "mapping"; mapping: MigrationMapping }
+  | { type: "region_basis"; basis: RegionBasis }
+  | { type: "migration"; qualification: MigrationQualification };
 
 interface Change<T> {
   result: T;
@@ -44,6 +55,9 @@ export class Workbench {
   private readonly releases = new Map<string, Release[]>();
   private readonly runs = new Map<string, Run>();
   private readonly reviews = new Map<string, Map<string, ReviewInput>>();
+  private readonly mappings = new Map<string, MigrationMapping>();
+  private readonly regionBases = new Map<string, RegionBasis>();
+  private readonly migrations = new Map<string, MigrationQualification>();
   private readonly journal: Journal<Event>;
   private readonly budget: Readonly<Budget>;
   private index = 0;
@@ -143,6 +157,42 @@ export class Workbench {
         checkReview(run, getLayout(this.layouts, run.layout), review);
         entries.set(key, review);
         this.reviews.set(review.run, entries);
+        return;
+      }
+      case "mapping": {
+        const { mapping } = event;
+        if (this.mappings.has(mapping.id) || !this.layouts.has(layoutKey(mapping.from))
+            || !this.layouts.has(layoutKey(mapping.to))) {
+          this.broken("映射重复或引用了未登记版式");
+        }
+        // 入账时再次解析，确保映射与两版的题/选项结构一致。
+        resolveMapping(
+          getLayout(this.layouts, mapping.from),
+          getLayout(this.layouts, mapping.to),
+          mapping,
+        );
+        this.mappings.set(mapping.id, mapping);
+        return;
+      }
+      case "region_basis": {
+        const { basis } = event;
+        const key = basisKey(basis);
+        if (this.regionBases.has(key)) {
+          this.broken("区域依据重复入账");
+        }
+        if (basis.run !== null && !this.runs.has(basis.run)) {
+          this.broken("区域依据引用了不存在的批次");
+        }
+        this.regionBases.set(key, basis);
+        return;
+      }
+      case "migration": {
+        const { qualification } = event;
+        if (this.migrations.has(qualification.id)
+            || !this.mappings.has(qualification.mapping)) {
+          this.broken("迁移资格重复或缺少映射");
+        }
+        this.migrations.set(qualification.id, qualification);
         return;
       }
       default:
@@ -354,5 +404,155 @@ export class Workbench {
       missing("未找到该批次的页面证据");
     }
     return structuredClone(result);
+  }
+
+  registerMapping(value: unknown): Registration<MigrationMapping> {
+    const mapping = readMapping(value);
+    return this.transact<Registration<MigrationMapping>>(() => {
+      const current = this.mappings.get(mapping.id);
+      if (current) {
+        if (digest(current) !== digest(mapping)) {
+          conflict("映射标识已经指向其他题/选项对应关系");
+        }
+        return { result: { data: current, replay: true } };
+      }
+      // 提前解析，引用不存在的题或拆并会被拒绝。
+      resolveMapping(
+        getLayout(this.layouts, mapping.from),
+        getLayout(this.layouts, mapping.to),
+        mapping,
+      );
+      return { result: { data: mapping, replay: false }, event: { type: "mapping", mapping } };
+    });
+  }
+
+  mapping(mappingId: string): MigrationMapping {
+    this.refresh();
+    const result = this.mappings.get(id(mappingId, "mapping"));
+    if (!result) {
+      missing("未登记该双版式映射");
+    }
+    return structuredClone(result);
+  }
+
+  establishBasis(value: unknown): Registration<RegionBasis> {
+    const row = object(value, "basis", ["layout", "run", "page"]);
+    const layoutRef = readRef(row.layout);
+    const runId = row.run === undefined || row.run === null ? null : id(row.run, "basis.run");
+    const page = readPage(row.page, "basis.page");
+    return this.transact<Registration<RegionBasis>>(() => {
+      const layout = getLayout(this.layouts, layoutRef);
+      if (runId !== null && !this.runs.has(runId)) {
+        missing("区域依据引用的批次不存在");
+      }
+      const basis = buildBasis(page, layout, runId);
+      const key = basisKey(basis);
+      const current = this.regionBases.get(key);
+      if (current) {
+        return { result: { data: structuredClone(current), replay: true } };
+      }
+      return { result: { data: structuredClone(basis), replay: false }, event: { type: "region_basis", basis } };
+    });
+  }
+
+  private readCheckInputs(value: unknown): { id: string; mappingId: string; inputs: CheckPageInput[] } {
+    const row = object(value, "migration", ["id", "mapping", "from", "to", "pages", "fragments"]);
+    const mappingId = id(row.mapping, "migration.mapping");
+    const mapping = this.mappings.get(mappingId) ?? missing("未登记该双版式映射");
+    const from = getLayout(this.layouts, readRef(row.from));
+    const to = getLayout(this.layouts, readRef(row.to));
+    if (mapping.from.id !== from.id || mapping.from.revision !== from.revision
+        || mapping.to.id !== to.id || mapping.to.revision !== to.revision) {
+      reject("迁移请求的版式引用与映射不一致");
+    }
+    const fragmentRows = row.fragments === undefined ? [] : (
+      Array.isArray(row.fragments) ? row.fragments : reject("migration.fragments 应为数组"));
+    const fragments = fragmentRows.map(item => readFragment(item, this.regionBases));
+    const inputs: CheckPageInput[] = list(row.pages, "migration.pages", 1, 32).map((item, index) => {
+      const path = `migration.pages[${index}]`;
+      const entry = object(item, path, ["run", "page", "source"]);
+      return {
+        run: entry.run === undefined || entry.run === null ? null : id(entry.run, `${path}.run`),
+        page: readPage(entry.page, `${path}.page`),
+        source: entry.source === undefined || entry.source === null
+          ? null
+          : readPage(entry.source, `${path}.source`),
+        fragments,
+      };
+    });
+    return { id: id(row.id, "migration.id"), mappingId, inputs };
+  }
+
+  submitMigration(value: unknown): Registration<MigrationQualification> {
+    this.refresh();
+    const { id: qualificationId, mappingId, inputs } = this.readCheckInputs(value);
+    return this.transact<Registration<MigrationQualification>>(() => {
+      const current = this.migrations.get(qualificationId);
+      if (current) {
+        return { result: { data: structuredClone(current), replay: true } };
+      }
+      const mapping = this.mappings.get(mappingId)!;
+      const from = getLayout(this.layouts, mapping.from);
+      const to = getLayout(this.layouts, mapping.to);
+      const qualification = qualifyMigration(qualificationId, from, to, mapping, inputs, {
+        runs: this.runs,
+        bases: this.regionBases,
+        reviews: this.reviews,
+        budgetVisits: this.budget.visits,
+      });
+      return {
+        result: { data: structuredClone(qualification), replay: false },
+        event: { type: "migration", qualification },
+      };
+    });
+  }
+
+  migration(qualificationId: string): MigrationQualification {
+    this.refresh();
+    const result = this.migrations.get(id(qualificationId, "migration"));
+    if (!result) {
+      missing("未找到该迁移资格");
+    }
+    return structuredClone(result);
+  }
+
+  checkForm(qualificationId: string, params: URLSearchParams): { covered: boolean; form: string } {
+    this.refresh();
+    const qualification = this.migrations.get(id(qualificationId, "migration"))
+      ?? missing("未找到该迁移资格");
+    const number = (name: string) => {
+      const text = params.get(name);
+      if (!text || !/^-?\d+$/.test(text)) {
+        reject(`form.${name} 应为整数`);
+      }
+      return Number(text);
+    };
+    const page = {
+      width: integer(number("width"), "form.width", 1, 1024),
+      height: integer(number("height"), "form.height", 1, 1024),
+      dx: integer(number("dx"), "form.dx", -32, 32),
+      dy: integer(number("dy"), "form.dy", -32, 32),
+    };
+    const form = `${page.width}x${page.height}@${page.dx},${page.dy}`;
+    return { covered: formCovered(qualification, page), form };
+  }
+
+  rerunMigration(value: unknown): { matches: boolean; impact: string[] } {
+    this.refresh();
+    const { id: qualificationId, inputs } = this.readCheckInputs(value);
+    const previous = this.migrations.get(qualificationId) ?? missing("未找到该迁移资格");
+    const mapping = this.mappings.get(previous.mapping)!;
+    const from = getLayout(this.layouts, mapping.from);
+    const to = getLayout(this.layouts, mapping.to);
+    const rebuilt = qualifyMigration(qualificationId, from, to, mapping, inputs, {
+      runs: this.runs,
+      bases: this.regionBases,
+      reviews: this.reviews,
+      budgetVisits: this.budget.visits,
+    });
+    return {
+      matches: rebuilt.certificate === previous.certificate,
+      impact: impactSurface(previous.report, rebuilt.report),
+    };
   }
 }
